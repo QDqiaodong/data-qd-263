@@ -121,3 +121,66 @@ else:
 
 `perf_metering.py` moves the same scenario to the middle of a 10**9-tick line, combines 12000 long overlapping readings with a few boundary readings, and runs both public entries in one process under a 128 MiB address-space limit using only the standard library.
 
+## Checkpoint recovery and storage-drain approval
+
+`recovery.py` plans executor recovery chains over a cache catalog of failure domains, immutable blobs and checkpoints. A checkpoint recipe is either a full recipe (`base_id is None`) or an incremental recipe applied on top of an earlier checkpoint of the same job. A recovery chain starts at one full recipe and follows increments, one stage per recipe; every stage reads all of its blobs and bytes accumulate across stages (the same blob read twice counts twice).
+
+`recovery_recipe(domains, blobs, checkpoints, requirement, offline)` treats the `offline` domain ids as unavailable and returns the best readable chain for `requirement = (tenant, job, min_generation, max_steps, max_bytes)`. It chooses the highest reachable generation, then the fewest bytes, then the fewest stages, then the lexicographically smallest `(checkpoint_id, variant_id)` sequence. The result is `(generation, bytes_to_read, steps)`; every step is `(checkpoint_id, variant_id, sources)` with `sources` sorted by blob id and each object served from its smallest online domain. It returns `None` when no chain fits.
+
+`approve_drain(...)` proves the planned drain is survivable before the maintenance driver runs. With every drain domain treated as unavailable, it first checks the drain alone, then each remaining domain failing one at a time in id order. Every running job must keep a chain reaching its `min_generation` inside its own step and byte limits in every state. On the first failure it returns `(False, (extra_failed_domain, tenant, job))` — `None` for the drain-only state, otherwise the extra domain — naming the lexicographically first job that loses every acceptable chain, and never calls the driver. Only when every state passes does it call `take_offline` once with the sorted drain tuple and return `(True, None)`. A refusal tells maintenance exactly which job needs another replica (and on which failing domain) before retrying.
+
+```python
+from recovery import approve_drain, recovery_recipe
+
+domains = ("blue", "green", "warm")
+blobs = [
+    ("a0", 2, ("green", "warm")),     # generation 0 full
+    ("f1", 6, ("green", "warm")),     # generation 1 standalone full
+    ("f2", 1, ("blue",)),             # generation 2 full, blue only
+    ("tail", 1, ("green",)),          # generation 2 increment over gen 1
+]
+checkpoints = [
+    ("c0", "alpha", "compile", 0, [("v0", None, ("a0",))]),
+    ("c1", "alpha", "compile", 1, [("full1", None, ("f1",))]),
+    ("c2", "alpha", "compile", 2, [
+        ("full2", None, ("f2",)),
+        ("tail2", "c1", ("tail",))]),
+]
+requirement = ("alpha", "compile", 2, 2, 7)
+
+# blue is already offline: the blue-only full is unreadable, so the executor
+# restarts at the gen-1 full and applies the tail increment: 6 + 1 = 7 bytes.
+generation, bytes_to_read, steps = recovery_recipe(
+    domains, blobs, checkpoints, requirement, offline=("blue",))
+assert generation == 2 and bytes_to_read == 7
+assert steps == (
+    ("c1", "full1", (("f1", "green"),)),
+    ("c2", "tail2", (("tail", "green"),)),
+)
+
+requirements = [requirement]
+driver_calls = []
+
+def take_offline(planned_domains):
+    driver_calls.append(planned_domains)
+
+# The tail's only surviving replica sits on green: draining blue and then
+# losing green would strand the job, so the drain is refused and the driver
+# is never invoked.
+ok, detail = approve_drain(domains, blobs, checkpoints, requirements,
+                          ("blue",), take_offline)
+assert ok is False
+assert detail == ("green", "alpha", "compile")
+assert driver_calls == []
+
+# Add one more tail replica on warm; now either extra failure is survivable.
+blobs = [row if row[0] != "tail" else ("tail", 1, ("green", "warm"))
+         for row in blobs]
+ok, detail = approve_drain(domains, blobs, checkpoints, requirements,
+                          ("blue",), take_offline)
+assert (ok, detail) == (True, None)
+assert driver_calls == [("blue",)]
+```
+
+`perf_recovery.py` builds a 2048-domain, 24000-checkpoint, 2000-job synthetic catalog (with a second catalog that adds the missing replica), runs both drain judgements back to back, and spot-checks the delivered read lists after representative extra failures. It runs under a 192 MiB address-space limit with the two timed judgements completing inside 24 seconds, standard library only.
+
