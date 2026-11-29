@@ -60,3 +60,64 @@ claimed = budget.claim_slot(1, {"cpu": 1})      # (("alpha", "build", "cpu"),)
 ```
 
 `perf_windowed.py` stress-checks the scale limits: 8 pools × 2048 slots, one 5000-job batch and an 8-seat claim, runnable under a 192 MiB address-space limit (`ulimit -v`) with only the standard library.
+
+## Hardware-counter metering
+
+`metering.py` reconciles overlapping hardware-counter readings into per-job and per-tenant usage on a shared executor. Counter intervals are half-open tick ranges and may cross job handovers; ticks without an owner still consume units that no tenant is billed for. Every tick uses an integer amount in `[0, max_per_tick]`.
+
+`meter_usage(duration, max_per_tick, ownership, readings)` returns `(jobs, tenants)`. Each entry carries the forced integer total, or `None` when the readings at hand leave more than one feasible value. A reading that no physical usage can satisfy (including two contradictory readings of the same range) raises `MeterConflict`.
+
+`collect_metered(...)` plans the cheapest set of on-demand device probes that guarantees every total, then calls the supplied `read_probe(probe_id, start, end)` callback once per chosen id in sorted id order. Planning and budget checks happen before any device access: `ProbeUnavailable` means no probe group can complete the job, and `ProbeBudgetExceeded` (with its `minimum_cost`) means the cheapest completing group costs more than `read_budget`. A probe result that contradicts the accumulated readings raises `MeterConflict` and stops further callbacks.
+
+```python
+from metering import (MeterConflict, ProbeBudgetExceeded,
+                      ProbeUnavailable, collect_metered, meter_usage)
+
+# Six ticks, at most 4 units each; one job spans two non-adjacent segments.
+ownership = [
+    (0, 1, "alpha", "a"), (2, 3, "alpha", "a"),
+    (1, 2, "alpha", "b"), (3, 4, "alpha", "c"),
+    (4, 5, "beta", "d"), (5, 6, "beta", "e"),
+]
+readings = [(0, 4, 8), (1, 2, 1), (4, 6, 5)]
+
+jobs, tenants = meter_usage(6, 4, ownership, readings)
+# tenants == (("alpha", 8), ("beta", 5)); b is forced to 1 while a, c, d, e
+# stay None until more readings arrive.
+
+# On-demand intervals the device can return, each with a request cost.
+probes = [
+    ("c-only", 3, 4, 2),
+    ("bridge", 3, 5, 2),
+    ("d-only", 4, 5, 5),
+]
+
+def read_probe(probe_id, start, end):
+    """Local stand-in for the device call: return the interval's true units."""
+    device = {"c-only": 2, "bridge": 5, "d-only": 3}
+    return device[probe_id]
+
+try:
+    probe_ids, jobs, tenants = collect_metered(
+        6, 4, ownership, readings, probes, read_budget=4,
+        read_probe=read_probe)
+except ProbeUnavailable:
+    # No combination of the offered probes can pin every job and tenant.
+    raise
+except ProbeBudgetExceeded as exc:
+    # No device call happened yet; fund at least exc.minimum_cost and retry.
+    print(f"need {exc.minimum_cost} more units of read budget")
+except MeterConflict:
+    # A returned reading contradicted an earlier one; no partial totals are
+    # returned and no further callback runs after the conflicting probe.
+    raise
+else:
+    # probe_ids == ("bridge", "c-only"); every job and tenant is now settled.
+    assert {(t, j): u for t, j, u in jobs} == {
+        ("alpha", "a"): 5, ("alpha", "b"): 1, ("alpha", "c"): 2,
+        ("beta", "d"): 3, ("beta", "e"): 2,
+    }
+```
+
+`perf_metering.py` moves the same scenario to the middle of a 10**9-tick line, combines 12000 long overlapping readings with a few boundary readings, and runs both public entries in one process under a 128 MiB address-space limit using only the standard library.
+
