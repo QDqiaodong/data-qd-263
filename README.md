@@ -184,3 +184,57 @@ assert driver_calls == [("blue",)]
 
 `perf_recovery.py` builds a 2048-domain, 24000-checkpoint, 2000-job synthetic catalog (with a second catalog that adds the missing replica), runs both drain judgements back to back, and spot-checks the delivered read lists after representative extra failures. It runs under a 192 MiB address-space limit with the two timed judgements completing inside 24 seconds, standard library only.
 
+## Incremental builds over dynamic dependencies
+
+`incremental_build.py` runs one target-initiated incremental build on the shared executor: it scans the dynamic inputs the current configuration selects and only then compiles the actions that really need it. `build_artifacts(tenant, job, sources, actions, targets, discover, compile_action, previous=None, *, parallelism=1)` resolves exactly the targets' actual dependency closure and returns `(receipts, snapshot)`.
+
+`discover(action, revision, read)` is a pure scan: up to 16 `read(input_id)` calls return source content fingerprints or the current output fingerprint of another action (resolving that action first), and the scan returns 0–32 distinct compile input IDs. `compile_action(action, revision, inputs)` executes one action over the sorted resolved `(input_id, fingerprint)` pairs and returns the product fingerprint; at most `parallelism` (1–8) compile callbacks run at once. While an action's version is unchanged, its previous control reads are rechecked in their original order — all equal reuses the scan, and the first changed value triggers a fresh scan without chasing later recorded reads. A compile is reused when the version and the complete sorted input sequence match the record, so an upstream rebuild with an unchanged product fingerprint keeps every downstream action reused, while a renamed input forces a recompile even at the same fingerprint.
+
+Receipts carry one `(action, fingerprint, controls, inputs)` row per resolved action, sorted by action ID. The opaque snapshot is handed back as `previous` on the next build of the same `(tenant, job)`; a failed build delivers none and never mutates the old one. A reference to an undeclared ID raises `BuildMissing` (`exc.input_id`); active scan reads and compile inputs forming a cycle raise `BuildCycle` (`exc.cycle`, first == last); dependency paths may pass through at most 64 actions.
+
+```python
+from incremental_build import BuildCycle, BuildMissing, build_artifacts
+
+# "pick" scans the generated "select" action to choose its real input;
+# "package" bundles whatever "pick" produced.
+sources = {"config": "v1", "data": "d1"}
+actions = {"select": "1", "pick": "1", "package": "1"}
+
+def discover(action, revision, read):
+    if action == "select":
+        return ["config"]
+    if action == "pick":
+        # The selector's current output picks the real compile input.
+        return ["data"] if read("select") == "sel:v1" else ["extra"]
+    return ["pick"]
+
+def compile_action(action, revision, inputs):
+    if action == "select":
+        return "sel:" + dict(inputs)["config"]
+    return "out:" + action
+
+snapshot = None
+try:
+    receipts, snapshot = build_artifacts(
+        "tenant", "job", sources, actions, ["package"],
+        discover, compile_action, previous=snapshot, parallelism=2)
+except BuildMissing as exc:
+    # An active branch referenced an undeclared ID: declare exc.input_id
+    # in sources or actions and retry with the same previous snapshot.
+    raise
+except BuildCycle as exc:
+    # exc.cycle lists the actions on the loop (first == last); change the
+    # configuration so the scan stops selecting them and retry.
+    raise
+
+# Pass the delivered snapshot back as `previous` on the next build of the
+# same (tenant, job): with nothing changed, every action is reused and no
+# compile callback runs.
+receipts, snapshot = build_artifacts(
+    "tenant", "job", sources, actions, ["package"],
+    discover, compile_action, previous=snapshot)
+assert [row[0] for row in receipts] == ["package", "pick", "select"]
+```
+
+`perf_incremental_build.py` declares 12000 actions and builds 1800 package targets, then switches 3600 fragments from a retired shared input to freshly generated ones (600 of them scanning first-time-needed generated control actions) and rebuilds from the old snapshot with the retired control input deleted: every new input and fragment really compiles, all 1800 packages stay reused, and unused declared actions never run. Both builds share one process under a 160 MiB address-space limit, with the second build completing within 8600 scans and 16 seconds, standard library only.
+
