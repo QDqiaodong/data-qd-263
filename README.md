@@ -238,3 +238,56 @@ assert [row[0] for row in receipts] == ["package", "pick", "select"]
 
 `perf_incremental_build.py` declares 12000 actions and builds 1800 package targets, then switches 3600 fragments from a retired shared input to freshly generated ones (600 of them scanning first-time-needed generated control actions) and rebuilds from the old snapshot with the retired control input deleted: every new input and fragment really compiles, all 1800 packages stay reused, and unused declared actions never run. Both builds share one process under a 160 MiB address-space limit, with the second build completing within 8600 scans and 16 seconds, standard library only.
 
+## Masked log relay for the shared executor
+
+`build_log.py` is a durable disk relay that a build executor (producer) and the forwarder open independently from one dedicated directory. Output is appended in chunks and the forwarder only ever receives a masked, acknowledged prefix; when the forwarder disconnects, unconfirmed bytes stay on disk within a capacity shared by every tenant.
+
+`LogSpool(directory, capacity)` fixes a byte capacity (1 B–256 MiB) on first creation; reopening with a different capacity raises `SpoolConflict`. `open_stream(tenant, job, channel, patterns)` registers one channel (all three identifiers are 1–128 characters) carrying 0–16 distinct 1–64 byte masking literals and returns the `(tenant, job, channel)` stream id. Reporting the same rules again in any order is a retry; changing a channel's rules raises `SpoolConflict`, and a directory holds at most 512 channels.
+
+`append(stream, offset, data, *, final=False)` writes up to 65536 raw bytes starting exactly at the current end (an empty `data` is allowed only together with `final=True`) and returns the new end offset. Repeating the most recent successful write with the same start, length, SHA-256 and `final` returns the same end even after it was acknowledged or the channel closed; any other mismatch raises `SpoolConflict`.
+
+`pull(stream, max_bytes)` returns `(offset, data)` with the safe masked bytes after the confirmed position, filling up to `max_bytes` (1–65536) and returning `None` once nothing is readable. With `N` bytes written and longest literal length `L` (1 when there are no rules), only `max(0, N-L+1)` bytes are safe until `final`; afterwards all `N` are. Masked bytes may be pulled again after a reopen until they are acknowledged. `ack(stream, next_offset)` confirms a prefix that was already delivered and returns the current confirmed offset; an older or equal acknowledgement is a no-op, and confirming past the delivered end raises `SpoolConflict`.
+
+Capacity is `sum(written - confirmed)` over all channels; only acknowledgement frees space, so delivered-but-unconfirmed, masked-but-unpulled and waiting-for-input bytes all count. A write that would exceed it raises `SpoolFull` and changes nothing, so the same write can be retried after space is freed; separate instances opening the same directory share one serialized view and never overshoot the remaining quota. Every successful call is committed before it returns, so it survives an immediate process exit, and a call that raises leaves no state behind.
+
+```python
+import tempfile
+from build_log import LogSpool, SpoolFull
+
+spool = LogSpool(tempfile.mkdtemp(), 12)
+alpha = spool.open_stream("alpha", "build", "stdout",
+                          [b"abcde", b"bcdef", b"efg"])
+beta = spool.open_stream("beta", "build", "stderr", [])
+gamma = spool.open_stream("gamma", "build", "stdout", [])
+
+spool.append(alpha, 0, b"xab")
+spool.append(alpha, 3, b"cdef")                 # "abcde" spans both writes
+spool.append(beta, 0, b"hello", final=True)
+
+# 7 bytes written, longest rule 5: only the first 3 are safe.  "abcde" is
+# masked (the trailing "ef" of the first match is covered), so "abcdef" -> "x**".
+assert spool.pull(alpha, 100) == (0, b"x**")
+
+# Alpha's 3 delivered bytes and beta's 5 readable bytes fill 8 of 12; a 3-byte
+# gamma write does not fit.
+try:
+    spool.append(gamma, 0, b"abc")
+except SpoolFull:
+    pass
+spool.ack(alpha, 3)                             # confirming frees exactly 3 bytes
+assert spool.append(gamma, 0, b"abc") == 3      # the same write now fits
+
+spool.pull(beta, 100); spool.ack(beta, 5)       # drain beta
+spool.append(alpha, 7, b"g!", final=True)       # close alpha
+assert spool.pull(alpha, 100) == (3, b"*****!") # "abcde", "bcdef" over "abcdef"
+
+# Pull in two pieces; a freshly reopened relay re-delivers the unconfirmed
+# prefix, so confirming after a restart still works.
+assert spool.pull(alpha, 3) == (3, b"***")
+reopened = LogSpool(spool._directory, 12)
+assert reopened.ack(alpha, 6) == 6
+assert reopened.pull(alpha, 100) == (6, b"**!")
+```
+
+`perf_build_log.py` writes a full 128 MiB relay twice and drains it in 64 KiB blocks with masking literals straddling the block edges, checking every block against the expected masked output. Four samples of the dedicated directory's total regular-file bytes (database, WAL, SHM) stay under 176 MiB while the two rounds run in one process under a 96 MiB address-space limit, standard library only.
+
