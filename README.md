@@ -238,6 +238,88 @@ assert [row[0] for row in receipts] == ["package", "pick", "select"]
 
 `perf_incremental_build.py` declares 12000 actions and builds 1800 package targets, then switches 3600 fragments from a retired shared input to freshly generated ones (600 of them scanning first-time-needed generated control actions) and rebuilds from the old snapshot with the retired control input deleted: every new input and fragment really compiles, all 1800 packages stay reused, and unused declared actions never run. Both builds share one process under a 160 MiB address-space limit, with the second build completing within 8600 scans and 16 seconds, standard library only.
 
+## Content-addressed artifacts and atomic releases
+
+`artifact_store.py` carries a build's products from the executor to the deployer. `build_artifacts` returns each target's product fingerprint (the SHA-256 of its full bytes); `ArtifactStore` stores those bytes once per distinct chunk and publishes a whole target set — its checksums and all of its content — as one commit per `(tenant, job)`. Same-machine builds and deploys open the same dedicated directory independently.
+
+`ArtifactStore(directory, capacity)` fixes a byte capacity (1 B–128 MiB) on first creation; reopening with a different capacity raises `ArtifactConflict`. A directory holds at most 64 published jobs and 128 simultaneous open leases. `tenant`, `job` and target IDs are 1–128 character strings and publishing is isolated by `(tenant, job)`.
+
+`publish(tenant, job, version, fingerprints, manifest, read_block)` makes a target set current. `version` is `1..2**31-1`; a higher version replaces the current one. Re-reporting the current version with identical fingerprints and manifest returns it without touching the source, while an older version or different content at the current version raises `ArtifactConflict`; a version that failed can be retried with fixed content. `fingerprints` is `{target: SHA-256}` from the build receipts and `manifest` is `{target: ((chunk_sha256, size), ...)}` (1–512 targets, ≤ 8192 chunk references and ≤ 96 MiB of distinct chunks). Chunk order gives byte order, chunks may repeat, and an empty artifact uses an empty sequence. Every chunk digest names one byte string and length in a directory; a stored length disagreement raises `ArtifactConflict`, disagreement inside one manifest raises `ValueError`, and malformed arguments raise `ValueError`.
+
+At publish time any chunk a current version or open lease holds is reused; every other needed chunk is requested once via `read_block(digest, size)` in any order — even one whose only holder lease closed during the call. Each chunk's type, length and digest are checked, then each target's full SHA-256 is checked in listed order: a bad chunk raises `ArtifactMismatch` with `exc.digest` set and `exc.target is None`; a bad artifact raises the same type with `exc.target` set and `exc.digest is None`. Callback errors propagate unchanged, and no failure switches any target or invalidates a lease.
+
+`open_current(tenant, job)` pins the whole current version and returns `(lease, version, fingerprints)`; `read(lease, target, offset, max_bytes)` reads up to 65536 bytes (`offset` in `[0, size]`, returning `b''` at the end) and `close(lease)` releases the lease. A lease keeps reading its original targets and bytes across a version switch and a reopen. Unknown targets, leases or positions raise `KeyError`; bad offsets or lengths raise `ValueError`.
+
+Capacity is the distinct chunks needed by every current version plus every open lease, shared chunks counted once. A publish checks the set it would create — the proposed version in place of this job's version, other jobs and all leases counted — before reading any block, and again against the leases that really exist at commit time. An oversized switch raises `ArtifactCapacity` (`exc.required` is the would-be total) and reads nothing; a switch rejected during a pause, or any mismatch, leaves the old version and every open lease intact. Only one publish runs per directory; another gets `ArtifactBusy`.
+
+Chunk bytes live in `chunks/` and bookkeeping in a SQLite database inside the directory. Every successful call has committed and survives an immediate exit, and a publish interrupted mid-callback leaves the old version readable and the leases valid; staged, unpublished bytes may use workspace but the directory reuses that space on completion, failure or reopen.
+
+```python
+import hashlib, tempfile
+from incremental_build import build_artifacts
+from artifact_store import (ArtifactCapacity, ArtifactMismatch, ArtifactStore)
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+blocks = {}                         # chunk digest -> bytes
+
+def chunks_of(data):
+    """Split a product into (chunk digest, size) rows in byte order."""
+    rows = []
+    for start in range(0, len(data), 4):
+        piece = data[start:start + 4]
+        blocks[digest(piece)] = piece
+        rows.append((digest(piece), len(piece)))
+    return tuple(rows)
+
+produced = {}                       # product digest -> full bytes
+
+def compile_action(action, revision, inputs):
+    data = ("%s:%s" % (action, ",".join("%s=%s" % pair for pair in inputs))).encode()
+    produced[digest(data)] = data
+    return digest(data)             # build fingerprint == full-artifact SHA-256
+
+def discover(action, revision, read):
+    return ["config"] if action == "select" else ["select"]
+
+receipts, _ = build_artifacts(
+    "alpha", "build", {"config": "v1"},
+    {"select": "1", "package": "1", "symbols": "1"},
+    ["package", "symbols"], discover, compile_action)
+fingerprints = {action: fp for action, fp, _c, _i in receipts}
+
+store = ArtifactStore(tempfile.mkdtemp(), 1024)
+manifest = {action: chunks_of(produced[fp])
+            for action, fp in fingerprints.items()}
+
+def read_block(block_digest, size):
+    return blocks[block_digest]
+
+try:
+    store.publish("alpha", "build", 1, fingerprints, manifest, read_block)
+except ArtifactCapacity as exc:
+    # Not enough room for this target set: free a lease or raise the
+    # capacity and retry the same publish.
+    raise SystemExit("need %d bytes" % exc.required)
+except ArtifactMismatch as exc:
+    # exc.target names a bad artifact; exc.digest names a bad chunk.
+    raise SystemExit("corrupt product for %r" % (exc.target or exc.digest))
+
+lease, version, live = store.open_current("alpha", "build")
+offset, data = 0, b""
+while True:
+    piece = store.read(lease, "package", offset, 6)  # read in segments
+    if not piece:
+        break
+    data += piece
+    offset += len(piece)
+assert digest(data) == live["package"]
+store.close(lease)
+```
+
+`perf_artifact_store.py` publishes three 56 MiB artifacts that share a 16 MiB prefix, under a 64 MiB capacity and a 64 MiB address-space limit. It samples the directory at each publish's last missing block and after every return (≤ 104 MiB of regular files, counting an inode once), reads both later versions back in 64 KiB segments, and fails a wrong-fingerprint attempt without disturbing version 2 — all inside 30 seconds, standard library only.
+
 ## Masked log relay for the shared executor
 
 `build_log.py` is a durable disk relay that a build executor (producer) and the forwarder open independently from one dedicated directory. Output is appended in chunks and the forwarder only ever receives a masked, acknowledged prefix; when the forwarder disconnects, unconfirmed bytes stay on disk within a capacity shared by every tenant.
